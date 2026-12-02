@@ -319,7 +319,7 @@ function setupIntroOverlay() {
     unlockAudio();
     const started = await newSeason();
     startBtn.disabled = false;
-    startBtn.textContent = "Enter the garden →";
+    startBtn.textContent = "Launch Market";
     if (started) {
       document.getElementById("intro-overlay").classList.add("hidden");
       document.getElementById("app-shell").inert = false;
@@ -807,12 +807,14 @@ async function advanceTick(manual = false) {
 // ---------- Rendering ----------
 function renderMacro() {
   const m = state.macro || {};
-  document.getElementById("macro-card").innerHTML = `
-    <p>Annual inflation<strong>${(100 * (m.inflation_ann || 0)).toFixed(1)}%</strong></p>
-    <p>Annual policy rate<strong>${(100 * (m.rf_rate_ann || 0)).toFixed(1)}%</strong></p>
-    <p>Term spread<strong>${(m.term_spread || 0).toFixed(2)}%</strong></p>
-    <p>Market conditions<strong>${m.recession ? "Recession" : "Stable"}</strong></p>
-    <p class="macro-note">${m.asof ? `Historical FRED snapshot · ${m.asof}` : "Demo macro assumptions · not live market data"}. Volatility ${Number(m.vol_mult || 1).toFixed(2)}×.</p>`;
+  const el = document.getElementById("macro-card");
+  el.innerHTML = `
+    <p><span class="font-semibold">Inflation (YoY):</span> ${(100 * (m.inflation_ann || 0)).toFixed(1)}%</p>
+    <p><span class="font-semibold">Fed Funds (annual):</span> ${(100 * (m.rf_rate_ann || 0)).toFixed(2)}%</p>
+    <p><span class="font-semibold">Term Spread:</span> ${(m.term_spread || 0).toFixed(2)}%</p>
+    <p><span class="font-semibold">Recession:</span> ${m.recession ? "Yes" : "No"}</p>
+    <p class="text-xs text-gray-500">${m.asof ? `Historical snapshot: ${m.asof}.` : "Demo assumptions, not live data."} Volatility multiplier applied: ${(m.vol_mult || 1).toFixed(2)}×</p>
+  `;
 }
 
 function renderMarket() {
@@ -821,21 +823,57 @@ function renderMarket() {
     ? document.activeElement.dataset.crop
     : null;
   grid.innerHTML = "";
+  if (!state.crops.length) {
+    grid.innerHTML = `<div class="col-span-full bg-white border border-dashed border-gray-300 rounded-lg p-6 text-center text-gray-500">
+      No plants yet. Start a season to populate the market garden.
+    </div>`;
+    return;
+  }
   state.crops.forEach((cid, idx) => {
     const arr = state.prices[cid] || [];
-    const last = arr.at(-1) || 100;
-    const prev = arr.at(-2) || last;
+    const last = arr[arr.length - 1] || 100;
+    const prev = arr[arr.length - 2] || last;
     const change = (last - prev) / (prev || 1);
+    const color =
+      change > 0 ? "price-up" : change < 0 ? "price-down" : "price-neutral";
     const meta = cropMeta(cid);
     const qty = state.holdings[cid] || 0;
+    const basis = state.costBasis[cid] || 0;
     const shortQty = state.shorts[cid] || 0;
-    const card = document.createElement("article");
-    card.className = `plant-card crop-${cid}`;
-    card.innerHTML = `<div class="crop-art"><span class="crop-symbol">${meta.symbol}</span><span class="risk-label">${meta.risk}</span><img src="${SPRITE_BASE}/${ensureGardenSprite(cid, idx)}_4.png" alt="${meta.name}"></div>
-      <div class="crop-body"><h3>${meta.name}</h3><p class="crop-tagline">${meta.tagline}</p>
-      <div class="crop-price-row"><span class="crop-price">${fmt(last)}</span><span class="crop-change ${change >= 0 ? "price-up" : "price-down"}">${pct(change)}</span></div>
-      <p class="crop-position">${qty ? `${qty} owned` : "No plants owned"}${shortQty ? ` · ${shortQty} short` : ""}</p>
-      <button data-crop="${cid}" aria-label="Trade ${meta.name}">Trade ${meta.symbol} <span aria-hidden="true">↗</span></button></div>`;
+    const shortBasis = state.shortBasis[cid] || 0;
+    let positionHtml = "";
+    if (qty > 0) {
+      const delta = basis > 0 ? (last - basis) / basis : 0;
+      const basisClass = delta >= 0 ? "text-green-600" : "text-red-600";
+      positionHtml += `<p class="text-xs ${basisClass}">Long ${qty} @ ${fmt(basis)} (${(delta * 100).toFixed(1)}%)</p>`;
+    }
+    if (shortQty > 0) {
+      const deltaShort = shortBasis > 0 ? (shortBasis - last) / shortBasis : 0;
+      const basisClassShort =
+        deltaShort >= 0 ? "text-green-600" : "text-red-600";
+      positionHtml += `<p class="text-xs ${basisClassShort}">Short ${shortQty} @ ${fmt(shortBasis)} (${(deltaShort * 100).toFixed(1)}%)</p>`;
+    }
+    const card = document.createElement("div");
+    card.className = "plant-card wood-panel pixel-panel pixel-thin p-6 fade-in";
+    card.innerHTML = `
+      <div class="flex items-start justify-between gap-6">
+        <div class="plant-card-details">
+          <div class="mb-2 flex justify-start">
+            <img class="market-card-image" src="${SPRITE_BASE}/${ensureGardenSprite(cid, idx)}_0.png" alt="${meta.name} seed">
+          </div>
+          <h4 class="text-lg font-semibold beige-text">${meta.name}</h4>
+          <p class="text-sm beige-text opacity-80">${meta.tagline}</p>
+          ${positionHtml}
+        </div>
+        <div class="text-right price-display">
+          <div class="text-2xl font-mono font-semibold beige-text">${fmt(last)}</div>
+          <div class="${color} text-sm">${pct(change)}</div>
+        </div>
+      </div>
+      <div class="mt-auto pt-4">
+        <button class="w-full bg-green-600 text-white px-3 py-2 rounded-lg hover:bg-green-700" data-crop="${cid}" aria-label="Trade ${meta.name}">Trade</button>
+      </div>
+    `;
     card
       .querySelector("button")
       .addEventListener("click", () => openTradeModal(cid));
@@ -1029,23 +1067,51 @@ function triggerBugEffect(duration = 7600) {
 
 function renderShorts() {
   const grid = document.getElementById("short-cards");
+  if (!grid) return;
   const active = state.crops.filter((cid) => (state.shorts[cid] || 0) > 0);
   if (!active.length) {
-    grid.innerHTML =
-      '<div class="shorted-empty"><b>No borrowed seeds yet.</b>Shorting lets you explore falling prices. If prices rise, your position loses value. Open a crop to try it.</div>';
+    grid.innerHTML = `<div class="col-span-full shorted-empty wood-panel pixel-panel pixel-thin p-6 text-center beige-text opacity-80">
+      No borrowed seeds. Use Borrow & Short to profit from falling prices.
+    </div>`;
     return;
   }
   grid.innerHTML = "";
-  active.forEach((cid) => {
-    const qty = state.shorts[cid];
-    const pnl = qty * (state.shortBasis[cid] - latestPrices()[cid]);
-    const row = document.createElement("div");
-    row.className = "short-position";
-    row.innerHTML = `<div><h3>${cropMeta(cid).name}</h3><p>${qty} borrowed · <span class="${pnl >= 0 ? "price-up" : "price-down"}">${fmtSigned(pnl)}</span></p></div><button class="secondary">Manage</button>`;
-    row
+  active.forEach((cid, idx) => {
+    const qty = state.shorts[cid] || 0;
+    const basis = state.shortBasis[cid] || 0;
+    const arr = state.prices[cid] || [];
+    const last = arr[arr.length - 1] || 100;
+    const prev = arr[arr.length - 2] || last;
+    const change = (last - prev) / (prev || 1);
+    const pnl = qty * (basis - last);
+    const pnlClass = pnl >= 0 ? "text-green-600" : "text-red-600";
+    const meta = cropMeta(cid);
+    const sprite = ensureGardenSprite(cid, idx);
+    const card = document.createElement("div");
+    card.className = "plant-card wood-panel pixel-panel pixel-thin p-6 fade-in";
+    card.innerHTML = `
+      <div class="flex items-start justify-between gap-6">
+        <div class="plant-card-details">
+          <div class="short-card-thumb mb-2">
+            <img class="market-card-image" src="${SPRITE_BASE}/${sprite}_4.png" alt="${meta.name} sprite">
+          </div>
+          <h4 class="text-lg font-semibold beige-text">${meta.name}</h4>
+          <p class="text-sm beige-text opacity-80">Borrowed ${qty} @ ${fmt(basis)}</p>
+          <p class="text-sm font-mono ${pnlClass}">${fmtSigned(pnl)} unrealized</p>
+        </div>
+        <div class="text-right price-display">
+          <div class="text-2xl font-mono font-semibold beige-text">${fmt(last)}</div>
+          <div class="${change > 0 ? "price-up" : change < 0 ? "price-down" : "price-neutral"} text-sm">${pct(change)}</div>
+        </div>
+      </div>
+      <div class="mt-auto pt-4">
+        <button class="w-full bg-blue-600 text-white px-3 py-2 rounded-lg hover:bg-blue-700" data-crop="${cid}">Manage</button>
+      </div>
+    `;
+    card
       .querySelector("button")
       .addEventListener("click", () => openTradeModal(cid));
-    grid.appendChild(row);
+    grid.appendChild(card);
   });
 }
 
@@ -1063,6 +1129,8 @@ function renderPortfolio() {
     value -= shortQty * (last[cid] || 0);
   }
   const growth = value - state.dayStartValue;
+  document.getElementById("header-cash").textContent = fmt(state.cash);
+  document.getElementById("header-portfolio-value").textContent = fmt(value);
   document.getElementById("stat-total-value").textContent = fmt(value);
   document.getElementById("stat-cash").textContent = fmt(state.cash);
   document.getElementById("stat-plants-owned").textContent = plants.toString();
@@ -1123,11 +1191,6 @@ function renderGarden() {
   grid.innerHTML = "";
 
   const crops = state.crops.slice(0, MAX_GARDEN_COLUMNS);
-  document.getElementById("garden-help").textContent = Object.values(
-    state.holdings,
-  ).some((q) => q > 0)
-    ? "Select a plot to tend your position. Up to four plots shown per crop."
-    : "Buy your first plants to bring this garden to life.";
   for (let i = 0; i < MAX_GARDEN_COLUMNS; i++) {
     const column = document.createElement("div");
     column.className = "garden-column";
@@ -1169,12 +1232,6 @@ function renderGarden() {
       column.appendChild(createGardenPlot(null, null));
     }
 
-    if (cid) {
-      const label = document.createElement("span");
-      label.className = "garden-name";
-      label.textContent = `${cropMeta(cid).symbol} · ${state.holdings[cid] || 0}`;
-      column.appendChild(label);
-    }
     grid.appendChild(column);
   }
 }
@@ -1342,7 +1399,7 @@ async function buildModalChart(cid) {
       datasets: [
         {
           label: "History",
-          borderColor: "#315b3e",
+          borderColor: "#9be7a8",
           pointRadius: 0,
           data: histData,
           borderWidth: 2,
@@ -1350,7 +1407,7 @@ async function buildModalChart(cid) {
         },
         {
           label: "Forecast",
-          borderColor: "#a47c2d",
+          borderColor: "#f3ca77",
           pointRadius: 0,
           data: [...Array(hist.length).fill(null), ...forecastData],
           borderWidth: 2,
@@ -1359,7 +1416,7 @@ async function buildModalChart(cid) {
         },
         {
           label: "Lower range",
-          borderColor: "#9ba98d",
+          borderColor: "#b7c7a4",
           pointRadius: 0,
           data: [...Array(hist.length).fill(null), ...bandLow],
           borderWidth: 1,
@@ -1368,7 +1425,7 @@ async function buildModalChart(cid) {
         },
         {
           label: "Upper range",
-          borderColor: "#9ba98d",
+          borderColor: "#b7c7a4",
           pointRadius: 0,
           data: [...Array(hist.length).fill(null), ...bandHigh],
           borderWidth: 1,
@@ -1385,7 +1442,7 @@ async function buildModalChart(cid) {
         legend: {
           display: true,
           labels: {
-            color: "#52664d",
+            color: "#f5ede0",
             font: {
               family: "system-ui, sans-serif",
               size: 10,
@@ -1398,11 +1455,11 @@ async function buildModalChart(cid) {
       scales: {
         y: {
           beginAtZero: false,
-          ticks: { color: "#52664d" },
+          ticks: { color: "#f5ede0" },
           grid: { color: "rgba(80, 105, 70, 0.12)" },
         },
         x: {
-          ticks: { color: "#52664d" },
+          ticks: { color: "#f5ede0" },
           grid: { color: "rgba(80, 105, 70, 0.08)" },
         },
       },

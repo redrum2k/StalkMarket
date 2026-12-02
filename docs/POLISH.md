@@ -2,14 +2,15 @@
 
 ## UI review
 
+The original visual design is restored. The cream dashboard redesign was rejected and is no longer used.
+
 | Before | After | Why |
 | --- | --- | --- |
-| Pixel font and outlined text on every label | Pixel headings with readable body text and tabular numbers | Preserve the game character while making prices and controls legible |
-| Busy grass and striped wood behind every panel | Cream cards, forest-green accents, a contained farm illustration | Give content a clear hierarchy |
-| 632px page on a 390px viewport | Responsive market, stats, garden, and dialogs | Remove horizontal overflow instead of hiding content |
-| Tiny seed icons and stretched dirt textures | Larger mature crop sprites and consistent soil plots | Make the crop identities and holdings easier to see |
-| Risk and report numbers in short-lived toasts | Persistent, keyboard-accessible dialogs with explanations | Give users time to read results |
-| Autoplay music and a moving market during trades | Sound toggle and paused clock inside dialogs | Keep the demo under the user's control |
+| Original grass, farm banner, wood panels, blue buttons, seed icons, dirt tiles, and pixel font | Same original assets and theme retained | Preserve the project's identity |
+| Card content and header exceeded narrow viewports | Cards, header, controls, and garden adapt to screen width | Fix clipping and horizontal overflow |
+| Fixed grass image left the document background inconsistent in full-page views | Original grass texture repeats down the page | Keep the original background throughout |
+| Low-contrast text on wooden panels | Cream text and distinct gain/loss colors | Improve legibility without changing the palette |
+| Modals could exceed small screens | Bounded, scrollable dialogs and charts | Keep every control reachable |
 
 ## Functional corrections
 
