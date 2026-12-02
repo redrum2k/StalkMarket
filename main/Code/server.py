@@ -1,6 +1,5 @@
 import os
 import math
-from pyexpat import model
 import time
 import random
 import copy
@@ -14,6 +13,8 @@ import numpy as np
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
+from pathlib import Path
 from pydantic import BaseModel, Field
 
 # Optional dependencies
@@ -732,7 +733,8 @@ class SimulateResponse(BaseModel):
 
 class ForecastRequest(BaseModel):
     season_id: str
-    horizon: int = 12
+    horizon: int = Field(12, ge=1, le=104)
+    asof_step: Optional[int] = Field(None, ge=0)
     crop_ids: Optional[List[str]] = None
 
 
@@ -746,9 +748,10 @@ class MonteCarloRequest(BaseModel):
     prices_now: Dict[str, float]
     weights: Dict[str, float]
     crop_params: List[CropParams]
-    horizon_steps: int = 12
-    dt: float = 1.0 / 52.0
-    N: int = 2000
+    cash_weight: float = Field(0.0, allow_inf_nan=False)
+    horizon_steps: int = Field(12, ge=1, le=104)
+    dt: float = Field(1.0 / 52.0, gt=0, le=1)
+    N: int = Field(2000, ge=10, le=5000)
 
 
 class MonteCarloResponse(BaseModel):
@@ -778,6 +781,7 @@ class FitRiskResponse(BaseModel):
 class ReportRequest(BaseModel):
     season_id: str
     rf_rate: float = 0.01
+    asof_step: Optional[int] = Field(None, ge=1)
 
 
 class ReportResponse(BaseModel):
@@ -797,10 +801,12 @@ class ReportResponse(BaseModel):
 api = FastAPI(title="FarmFinance Unified API", version="1.0.0")
 api.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
-# Serve frontend if "frontend" directory exists
-if os.path.isdir("frontend"):
-    api.mount("/", StaticFiles(directory="frontend", html=True), name="frontend")
+FRONTEND = Path(__file__).resolve().parent
+api.mount("/public", StaticFiles(directory=FRONTEND / "public"), name="public")
 
+@api.get("/", include_in_schema=False)
+def index():
+    return FileResponse(FRONTEND / "index.html")
 
 @api.get("/health")
 def health():
@@ -842,7 +848,7 @@ def simulate(req: SimulateRequest):
     macro = compute_macro_context(start="2024-01-01", end="2024-12-31")
     engine = EventEngine(copy.deepcopy(DEFAULT_EVENT_RULES))
     DB.event_engines[season_id] = engine
-    DB.season_params[season_id] = [cp.dict() for cp in req.crop_params]
+    DB.season_params[season_id] = [cp.model_dump() for cp in req.crop_params]
     DB.seasons[season_id] = dict(
         id=season_id,
         inflation=macro.get("inflation_ann", 0.02),
@@ -922,10 +928,8 @@ def advance_season(season_id: str, req: AdvanceRequest):
     new_prices: List[dict] = []
     new_events: List[dict] = []
 
-    seed = req.steps  # simple; not necessary
     if req.seed is not None:
-        seed = req.seed
-    np.random.seed(seed)
+        np.random.seed(req.seed)
 
     div_hhi = float(req.diversification_hhi) if req.diversification_hhi is not None else 0.0
     penalty = max(0.0, min(1.0, div_hhi - 0.35))
@@ -949,9 +953,6 @@ def advance_season(season_id: str, req: AdvanceRequest):
             base_next = step_price(prev_price, mu_effective, sig_adj, dt, seas[cid],
                                    lam=cp.jump_lam * (1.3 if macro.get("recession", False) else 1.0),
                                    mu_j=cp.jump_mu, sig_j=cp.jump_sig, use_llm=True)
-            if penalty > 0.0:
-                damp = max(0.6, 1.0 - 0.6 * penalty)
-                base_next *= damp
             shock = engine.log_return_shock(cid)
             price = float(base_next * math.exp(shock))
             latest_prices[cid] = price
@@ -967,7 +968,8 @@ def forecast_prices(req: ForecastRequest):
     if req.season_id not in DB.prices:
         raise HTTPException(404, "season not found")
     horizon = max(1, min(int(req.horizon or 12), 104))
-    season_rows = DB.prices[req.season_id]
+    season_rows = [row for row in DB.prices[req.season_id]
+                   if req.asof_step is None or row["ts"] <= req.asof_step]
     available_ids = sorted({row["crop_id"] for row in season_rows})
     crop_ids = req.crop_ids if req.crop_ids else available_ids
     forecasts: Dict[str, dict] = {}
@@ -993,9 +995,14 @@ def forecast_prices(req: ForecastRequest):
 def montecarlo(req: MonteCarloRequest):
     np.random.seed()
     idx = {cp.crop_id: i for i, cp in enumerate(req.crop_params)}
+    if any(c not in req.prices_now for c in idx):
+        raise HTTPException(422, "Missing current crop price")
     P0 = np.array([req.prices_now[c] for c in idx], dtype=float)
     w = np.array([req.weights.get(c, 0.0) for c in idx], dtype=float)
-    w = w / (w.sum() + EPS)
+    if not len(P0) or np.any(~np.isfinite(P0)) or np.any(P0 <= 0) or np.any(~np.isfinite(w)):
+        raise HTTPException(422, "Prices must be positive and weights must be finite")
+    if not math.isclose(float(w.sum()) + req.cash_weight, 1.0, abs_tol=1e-6):
+        raise HTTPException(422, "Crop and cash weights must sum to one")
     params = [dict(mu=cp.mu, sigma=cp.sigma, lam=cp.jump_lam, mu_j=cp.jump_mu, sig_j=cp.jump_sig) for cp in req.crop_params]
     wealth = np.zeros(req.N)
     for i in range(req.N):
@@ -1004,7 +1011,7 @@ def montecarlo(req: MonteCarloRequest):
             seas = [seasonal_multiplier(t, req.horizon_steps, req.crop_params[j].seasonality_strength) for j in range(len(req.crop_params))]
             for j in range(len(P)):
                 P[j] = step_price(P[j], mu=params[j]["mu"], sigma=params[j]["sigma"], dt=req.dt, seasonality_t=seas[j], lam=params[j]["lam"], mu_j=params[j]["mu_j"], sig_j=params[j]["sig_j"], use_llm=False)
-        wealth[i] = float(np.dot(w, P / (P0 + EPS)))
+        wealth[i] = req.cash_weight + float(np.dot(w, P / P0))
     pcts = np.percentile(wealth, [5, 25, 50, 75, 95]).tolist()
     losses = 1.0 - wealth
     var5 = float(np.percentile(losses, 95))
@@ -1037,18 +1044,22 @@ def fit_risk(req: FitRiskRequest):
 def report(req: ReportRequest):
     if req.season_id not in DB.prices:
         raise HTTPException(404, "season not found")
-    crop_ids = list({r["crop_id"] for r in DB.prices[req.season_id]})
-    steps = max(r["ts"] for r in DB.prices[req.season_id]) + 1
+    rows = [row for row in DB.prices[req.season_id]
+            if req.asof_step is None or row["ts"] <= req.asof_step]
+    if len({row["ts"] for row in rows}) < 2:
+        raise HTTPException(422, "A report needs at least two market observations")
+    crop_ids = sorted({r["crop_id"] for r in rows})
+    steps = max(r["ts"] for r in rows) + 1
     prices = {cid: np.zeros(steps) for cid in crop_ids}
-    for r in DB.prices[req.season_id]:
+    for r in rows:
         prices[r["crop_id"]][r["ts"]] = r["price"]
     rets = {cid: (prices[cid][1:] - prices[cid][:-1]) / (prices[cid][:-1] + EPS) for cid in crop_ids}
     port_rets = np.mean(np.vstack([rets[cid] for cid in crop_ids]), axis=0)
     def perf_summary(returns: np.ndarray, rf: float = 0.0) -> dict:
         r = returns
-        mean = float(r.mean()); vol = float(r.std(ddof=1) + EPS)
+        mean = float(r.mean()); vol = float((r.std(ddof=1) if r.size > 1 else 0.0) + EPS)
         sharpe = float((mean - rf) / vol)
-        downside = r[r < 0]; sortino = float((mean - rf) / (downside.std(ddof=1) + EPS)) if downside.size else float("inf")
+        downside = r[r < 0]; sortino = float((mean - rf) / (downside.std(ddof=1) + EPS)) if downside.size > 1 else None
         cum = np.cumprod(1 + r); peak = np.maximum.accumulate(cum); dd = 1 - cum / (peak + EPS)
         mdd = float(dd.max()); wealth = float(cum[-1])
         return dict(mean=mean, vol=vol, sharpe=sharpe, sortino=sortino, wealth=wealth, mdd=mdd)
@@ -1057,7 +1068,7 @@ def report(req: ReportRequest):
     metrics = perf_summary(port_rets, rf=rf_weekly)
     weights = np.ones(len(crop_ids)) / len(crop_ids)
     HHI = float(np.sum(weights ** 2)); N_eff = float(1.0 / (HHI + EPS))
-    M = np.vstack([rets[cid] for cid in crop_ids]); C = np.corrcoef(M) if M.shape[1] > 1 else np.eye(len(crop_ids))
+    M = np.vstack([rets[cid] for cid in crop_ids]); C = np.nan_to_num(np.corrcoef(M), nan=0.0) if M.shape[1] > 1 else np.eye(len(crop_ids))
     mkt = port_rets; X = np.vstack([np.ones_like(mkt), mkt]).T
     coef = np.linalg.lstsq(X, port_rets, rcond=None)[0]; alpha, beta = float(coef[0]), float(coef[1])
     tips = []
@@ -1090,7 +1101,16 @@ def demo_seed(season_id: str = "S1"):
     return {"ok": True, "season_id": season_id, "n_prices": len(res.prices), "macro": res.macro}
 
 
-# Run with uvicorn main:api --reload
+@api.get("/{asset}", include_in_schema=False)
+def frontend_asset(asset: str):
+    if asset not in {"app.js", "styles.css", "utilities.css"}:
+        raise HTTPException(404, "Not found")
+    return FileResponse(FRONTEND / asset)
+
+
+
+
+# Run with uvicorn main.Code.server:api --reload
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:api", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("main.Code.server:api", host="0.0.0.0", port=8000, reload=True)

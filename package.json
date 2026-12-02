@@ -1,0 +1,17 @@
+{
+  "name": "stalk-market",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pixel-art investing sandbox",
+  "scripts": {
+    "build:css": "tailwindcss -i main/Code/tailwind.css -o main/Code/utilities.css --content 'main/Code/*.{html,js}' --minify",
+    "test:browser": "node tests/browser.cjs",
+    "format": "prettier --write main/Code/app.js main/Code/index.html main/Code/styles.css tests/browser.cjs"
+  },
+  "devDependencies": {
+    "tailwindcss": "3.4.17",
+    "playwright": "1.65.2",
+    "@axe-core/playwright": "4.13.0",
+    "prettier": "3.10.1"
+  }
+}
